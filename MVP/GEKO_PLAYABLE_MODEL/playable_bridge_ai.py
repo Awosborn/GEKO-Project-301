@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import random
 import sys
 from pathlib import Path
@@ -21,6 +22,29 @@ from typing import Dict, List, Mapping, Sequence, Tuple
 
 PACKAGE_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(PACKAGE_ROOT))
+
+# Model folders: $GEKO_BID_MODEL_DIR / $GEKO_CARD_MODEL_DIR win; otherwise an installed v2
+# model (python -m geko_train install ...) is preferred over the original v1 model.
+V1_BID_MODEL_DIR = PACKAGE_ROOT / "BEST_BIDDING" / "model"
+V1_CARD_MODEL_DIR = PACKAGE_ROOT / "BEST_CARD_PLAY" / "model"
+V2_BID_MODEL_DIR = PACKAGE_ROOT / "BEST_BIDDING_V2" / "model"
+V2_CARD_MODEL_DIR = PACKAGE_ROOT / "BEST_CARD_PLAY_V2" / "model"
+# Profile 31 = "GEKO Core 2/1", the card the v2 rules engine and models play.
+DEFAULT_STRATEGY_PROFILE = int(os.environ.get("GEKO_STRATEGY_PROFILE", "31"))
+
+
+def _pick_model_dir(env_name: str, v2_dir: Path, v1_dir: Path) -> Path:
+    if os.environ.get(env_name):
+        return Path(os.environ[env_name])
+    return v2_dir if v2_dir.exists() else v1_dir
+
+
+def bid_model_dir() -> Path:
+    return _pick_model_dir("GEKO_BID_MODEL_DIR", V2_BID_MODEL_DIR, V1_BID_MODEL_DIR)
+
+
+def card_model_dir() -> Path:
+    return _pick_model_dir("GEKO_CARD_MODEL_DIR", V2_CARD_MODEL_DIR, V1_CARD_MODEL_DIR)
 
 from BEST_CARD_PLAY.best_card_play import (  # noqa: E402
     ALL_CARDS,
@@ -108,19 +132,27 @@ def _bid_rank(contract_bid: str) -> int:
 
 
 def _last_contract(prefix: Sequence[str]) -> Tuple[str, int] | None:
+    """(bid, index in prefix) of the last contract bid."""
     for idx in range(len(prefix) - 1, -1, -1):
         bid = normalize_bid(prefix[idx])
         if len(bid) >= 2 and bid[0] in "1234567" and bid[1:] in TRUMP_ORDER:
-            return bid, (idx % 4) + 1
+            return bid, idx
     return None
 
 
 def _last_non_pass_action(prefix: Sequence[str]) -> Tuple[str, int] | None:
+    """(call, index in prefix) of the last call that was not a pass."""
     for idx in range(len(prefix) - 1, -1, -1):
         bid = normalize_bid(prefix[idx])
         if bid != "P":
-            return bid, (idx % 4) + 1
+            return bid, idx
     return None
+
+
+def _made_by_my_side(prefix: Sequence[str], idx: int) -> bool:
+    # The player to act sits len(prefix) calls after the dealer, so the call at idx was made
+    # by partner or me exactly when the distance back to it is even. Works for any dealer.
+    return (len(prefix) - idx) % 2 == 0
 
 
 def is_legal_bid(candidate_bid: str, *, seat_to_act: int, bid_prefix: Sequence[str]) -> bool:
@@ -134,8 +166,7 @@ def is_legal_bid(candidate_bid: str, *, seat_to_act: int, bid_prefix: Sequence[s
     if bid == "X":
         if not last_contract:
             return False
-        _, contract_player = last_contract
-        if partnership(seat_to_act) == partnership(contract_player):
+        if _made_by_my_side(bid_prefix, last_contract[1]):
             return False
         if last_non_pass and last_non_pass[0] in {"X", "XX"}:
             return False
@@ -144,8 +175,7 @@ def is_legal_bid(candidate_bid: str, *, seat_to_act: int, bid_prefix: Sequence[s
     if bid == "XX":
         if not last_non_pass or last_non_pass[0] != "X" or not last_contract:
             return False
-        _, contract_player = last_contract
-        return partnership(seat_to_act) == partnership(contract_player)
+        return _made_by_my_side(bid_prefix, last_contract[1])
 
     if len(bid) < 2 or bid[0] not in "1234567" or bid[1:] not in TRUMP_ORDER:
         return False
@@ -305,7 +335,7 @@ def bid_follows_strategy(
         if hcp < open_min:
             return False, f"{hcp} HCP below seat-{seat} opening minimum {open_min}."
 
-    if normalized == "1NT":
+    if normalized == "1NT" and is_opening_bid:  # 1NT responses/overcalls have other ranges
         nt_min = int(answers[IDX_1NT_MIN])
         nt_max = int(answers[IDX_1NT_MAX])
         if not (nt_min <= hcp <= nt_max):
@@ -470,6 +500,57 @@ def bid_feature_vector(row: Mapping[str, object]) -> List[float]:
     return features
 
 
+# --------------------------------------------------------------------------- schema v2 features
+# v1 features only see the last call and last contract. 2/1 meaning depends on the whole
+# sequence (1S-2C is game forcing, 1S-1NT is not), so v2 adds the auction history
+# relative to the player to act: 0 = me, 1 = LHO, 2 = partner, 3 = RHO.
+BID_INDEX = {bid: index for index, bid in enumerate(ALL_BIDS)}
+AUCTION_HISTORY_DIM = 4 * len(ALL_BIDS) + 4 * (len(ALL_BIDS) + 1) + 5 + 4
+
+
+def auction_history_features(row: Mapping[str, object]) -> List[float]:
+    seat = int(row.get("seat_to_act", 0))
+    dealer = int(row.get("dealer", 1))
+    prefix = [normalize_bid(bid) for bid in row.get("bid_prefix", [])]
+    made = [[0.0] * len(ALL_BIDS) for _ in range(4)]
+    counts = [0, 0, 0, 0]
+    opener_relative = None
+    for index, bid in enumerate(prefix):
+        bid_index = BID_INDEX.get(bid)
+        if bid_index is None:
+            continue
+        relative = (seat_after_calls(dealer, index) - seat) % 4
+        made[relative][bid_index] = 1.0
+        if bid != "P":
+            counts[relative] += 1
+        if opener_relative is None and is_contract_bid(bid):
+            opener_relative = relative
+    recent: List[float] = []
+    for back in range(1, 5):  # most recent call first (RHO, partner, LHO, me)
+        slot = [0.0] * (len(ALL_BIDS) + 1)
+        if len(prefix) >= back and prefix[-back] in BID_INDEX:
+            slot[BID_INDEX[prefix[-back]]] = 1.0
+        else:
+            slot[-1] = 1.0
+        recent.extend(slot)
+    opener = [0.0] * 5
+    opener[0 if opener_relative is None else opener_relative + 1] = 1.0
+    features: List[float] = []
+    for row_bits in made:
+        features.extend(row_bits)
+    features.extend(recent)
+    features.extend(opener)
+    features.extend(min(count, 6) / 6.0 for count in counts)
+    return features
+
+
+def bid_feature_vector_v2(row: Mapping[str, object]) -> List[float]:
+    return bid_feature_vector(row) + auction_history_features(row)
+
+
+BID_FEATURE_FUNCTIONS = {1: bid_feature_vector, 2: bid_feature_vector_v2}
+
+
 def resize_feature_vector(features: Sequence[float], target_dim: int) -> List[float]:
     values = [float(value) for value in features]
     if len(values) >= target_dim:
@@ -543,14 +624,44 @@ def masked_probs(probabilities: Sequence[float], legal_mask: Sequence[bool]) -> 
     return [(1.0 / legal_count) if is_legal and legal_count else 0.0 for is_legal in legal_mask]
 
 
+def make_bid_row(
+    *,
+    seat_to_act: int,
+    hand_cards: Sequence[str],
+    bid_prefix: Sequence[str],
+    dealer: int,
+    vulnerability: Mapping[str, bool] | None,
+    strategy_answers: Sequence[int],
+) -> Dict[str, object]:
+    """The exact feature-input row used at play time. Training builds rows with this too."""
+    prefix = [normalize_bid(bid) for bid in bid_prefix]
+    return {
+        "dealer": int(dealer),
+        "seat_to_act": int(seat_to_act),
+        "seat_relative_to_dealer": seat_relative_to_dealer(seat_to_act, dealer),
+        "auction_index": len(prefix),
+        "bid_prefix": prefix,
+        "hand_cards": [normalize_card(card) for card in hand_cards],
+        "vulnerability": dict(vulnerability or {}),
+        "bidding_phase": bidding_phase_from_prefix(prefix, seat_to_act=seat_to_act, dealer=dealer),
+        "strategy_answers": [int(value) for value in strategy_answers],
+    }
+
+
 class BiddingModel:
     def __init__(self, model_dir: str | Path | None = None) -> None:
-        self.model_dir = Path(model_dir) if model_dir else PACKAGE_ROOT / "BEST_BIDDING" / "model"
+        self.model_dir = Path(model_dir) if model_dir else bid_model_dir()
         self.label_vocab = self._read_labels(self.model_dir / "label_map.json")
         self.config = json.loads((self.model_dir / "bid_feature_config.json").read_text(encoding="utf-8"))
         self.calibration = self._read_optional_json(self.model_dir / "calibration.json")
         self.input_dim = int(self.config.get("input_dim", 191))
         self.hidden_dim = int(self.config.get("hidden_dim", 512))
+        self.schema_version = int(self.config.get("schema_version", 1))
+        if self.schema_version not in BID_FEATURE_FUNCTIONS:
+            raise ValueError(f"Unsupported bidding feature schema {self.schema_version} in {self.model_dir}")
+        self.feature_function = BID_FEATURE_FUNCTIONS[self.schema_version]
+        # v1 relied on hard strategy guardrails; v2 models learn the system and only need legality.
+        self.use_guardrails = bool(self.config.get("uses_hard_bidding_guardrails", True))
         self.model = self._load_model()
 
     @staticmethod
@@ -603,7 +714,7 @@ class BiddingModel:
     def logits_for_row(self, row: Mapping[str, object]) -> List[float]:
         import torch
 
-        vector = resize_feature_vector(bid_feature_vector(row), self.input_dim)
+        vector = resize_feature_vector(self.feature_function(row), self.input_dim)
         x = torch.tensor([vector], dtype=torch.float32)
         with torch.no_grad():
             logits = self.model(x)[0]
@@ -620,29 +731,27 @@ class BiddingModel:
         strategy_answers: Sequence[int],
         top_k: int = 5,
     ) -> Dict[str, object]:
-        prefix = [normalize_bid(bid) for bid in bid_prefix]
-        hand = [normalize_card(card) for card in hand_cards]
-        row = {
-            "dealer": int(dealer),
-            "seat_to_act": int(seat_to_act),
-            "seat_relative_to_dealer": seat_relative_to_dealer(seat_to_act, dealer),
-            "auction_index": len(prefix),
-            "bid_prefix": prefix,
-            "hand_cards": hand,
-            "vulnerability": dict(vulnerability or {}),
-            "bidding_phase": bidding_phase_from_prefix(prefix, seat_to_act=seat_to_act, dealer=dealer),
-            "strategy_answers": [int(value) for value in strategy_answers],
-        }
+        row = make_bid_row(
+            seat_to_act=seat_to_act,
+            hand_cards=hand_cards,
+            bid_prefix=bid_prefix,
+            dealer=dealer,
+            vulnerability=vulnerability,
+            strategy_answers=strategy_answers,
+        )
+        prefix = row["bid_prefix"]
+        hand = row["hand_cards"]
         raw_probs = softmax(self.logits_for_row(row))
         raw_probs = apply_label_biases(raw_probs, self.label_vocab, select_label_biases(self.calibration, prefix))
         legal_set = set(legal_bids(seat_to_act=seat_to_act, bid_prefix=prefix))
         strategy_complete = len(strategy_answers) >= STRATEGY_ANSWER_COUNT
+        apply_guardrails = strategy_complete and self.use_guardrails
         legal_mask: List[bool] = []
         rejections: Dict[str, str] = {}
         vuln = vulnerability_by_seat(vulnerability or {})
         for label in self.label_vocab:
             legal = normalize_bid(label) in legal_set
-            if legal and strategy_complete:
+            if legal and apply_guardrails:
                 follows, reason = bid_follows_strategy(
                     label,
                     hand,
@@ -666,7 +775,8 @@ class BiddingModel:
             "recommended_bid": rows[0]["bid"] if rows else "P",
             "top_k": rows[: max(1, int(top_k))],
             "legal_bids": [bid for bid in self.label_vocab if normalize_bid(bid) in legal_set],
-            "strategy_guardrails_applied": strategy_complete,
+            "strategy_guardrails_applied": apply_guardrails,
+            "feature_schema": self.schema_version,
             "strategy_rejections": rejections,
         }
 
@@ -788,8 +898,8 @@ def list_profiles() -> None:
 
 
 def run_ai_only(args: argparse.Namespace) -> None:
-    bidding_model = BiddingModel()
-    card_model = BestCardPlayModel(PACKAGE_ROOT / "BEST_CARD_PLAY" / "model")
+    bidding_model = BiddingModel(args.bid_model_dir)
+    card_model = BestCardPlayModel(args.card_model_dir or card_model_dir())
     strategy_answers = strategy_answers_for_profile(args.strategy_profile)
     for board in range(1, int(args.boards) + 1):
         print(f"\n=== Board {board} ===")
@@ -814,7 +924,7 @@ def run_ai_only(args: argparse.Namespace) -> None:
 
 
 def run_bid(args: argparse.Namespace) -> None:
-    model = BiddingModel()
+    model = BiddingModel(args.bid_model_dir)
     strategy_answers = strategy_answers_for_profile(args.strategy_profile)
     result = model.predict(
         seat_to_act=args.seat,
@@ -829,7 +939,7 @@ def run_bid(args: argparse.Namespace) -> None:
 
 
 def run_card(args: argparse.Namespace) -> None:
-    model = BestCardPlayModel(PACKAGE_ROOT / "BEST_CARD_PLAY" / "model")
+    model = BestCardPlayModel(args.card_model_dir or card_model_dir())
     contract = {
         key: value
         for key, value in {
@@ -857,7 +967,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Play with the packaged GEKO bidding and card-play models.")
     parser.add_argument("--mode", choices=("ai-only", "bid", "card"), default="ai-only")
     parser.add_argument("--list-profiles", action="store_true")
-    parser.add_argument("--strategy-profile", type=int, default=1)
+    parser.add_argument("--strategy-profile", type=int, default=DEFAULT_STRATEGY_PROFILE,
+                        help="Strategy profile index (default 31 = GEKO Core 2/1, or $GEKO_STRATEGY_PROFILE).")
+    parser.add_argument("--bid-model-dir", default=None,
+                        help="Bidding model folder (default $GEKO_BID_MODEL_DIR or BEST_BIDDING/model).")
+    parser.add_argument("--card-model-dir", default=None,
+                        help="Card-play model folder (default $GEKO_CARD_MODEL_DIR or BEST_CARD_PLAY/model).")
     parser.add_argument("--boards", type=int, default=1)
     parser.add_argument("--seed", type=int, default=31)
     parser.add_argument("--top-k", type=int, default=5)
