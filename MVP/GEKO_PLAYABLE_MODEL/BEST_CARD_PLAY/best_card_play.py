@@ -355,6 +355,32 @@ def masked_softmax(logits: Sequence[float], legal: Sequence[bool]) -> List[float
     return [weight / total for weight in weights]
 
 
+def make_card_row(
+    *,
+    seat_to_act: int,
+    hand_cards: Sequence[str],
+    play_prefix: Sequence[Mapping[str, object]] | None = None,
+    trick_cards: Sequence[str] | None = None,
+    auction_bids: Sequence[str] | None = None,
+    derived_contract: Mapping[str, object] | None = None,
+    visible_dummy_hand: Sequence[str] | None = None,
+    vulnerability: Mapping[str, bool] | None = None,
+) -> Dict[str, object]:
+    """The exact feature-input row used at play time. Training builds rows with this too."""
+    prefix = list(play_prefix or [])
+    if not prefix and trick_cards:
+        prefix = [{"player": index + 1, "card": card} for index, card in enumerate(trick_cards)]
+    return {
+        "seat_to_act": int(seat_to_act),
+        "auction_bids": list(auction_bids or []),
+        "play_prefix": prefix,
+        "hand_cards": [normalize_card(card) for card in hand_cards],
+        "derived_contract": dict(derived_contract or {}),
+        "visible_dummy_hand": [normalize_card(card) for card in (visible_dummy_hand or [])],
+        "vulnerability": dict(vulnerability or {}),
+    }
+
+
 class BestCardPlayModel:
     """Load and run the packaged best card-play policy model."""
 
@@ -429,21 +455,20 @@ class BestCardPlayModel:
         vulnerability: Mapping[str, bool] | None = None,
         top_k: int = 5,
     ) -> Dict[str, object]:
-        prefix = list(play_prefix or [])
-        if not prefix and trick_cards:
-            prefix = [{"player": index + 1, "card": card} for index, card in enumerate(trick_cards)]
+        row = make_card_row(
+            seat_to_act=seat_to_act,
+            hand_cards=hand_cards,
+            play_prefix=play_prefix,
+            trick_cards=trick_cards,
+            auction_bids=auction_bids,
+            derived_contract=derived_contract,
+            visible_dummy_hand=visible_dummy_hand,
+            vulnerability=vulnerability,
+        )
+        prefix = row["play_prefix"]
         current_trick = list(trick_cards or current_trick_cards_from_play_prefix(prefix))
-        hand = [normalize_card(card) for card in hand_cards]
+        hand = row["hand_cards"]
         legal = set(legal_cards(hand_cards=hand, trick_cards=current_trick))
-        row = {
-            "seat_to_act": int(seat_to_act),
-            "auction_bids": list(auction_bids or []),
-            "play_prefix": prefix,
-            "hand_cards": hand,
-            "derived_contract": dict(derived_contract or {}),
-            "visible_dummy_hand": [normalize_card(card) for card in (visible_dummy_hand or [])],
-            "vulnerability": dict(vulnerability or {}),
-        }
         logits = self.logits_for_row(row)
         raw_probs = softmax(logits)
         legal_mask = [label in legal for label in self.label_vocab]

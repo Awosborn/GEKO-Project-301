@@ -290,21 +290,34 @@ _geko_loaded = False
 _geko_bidding_model: Any = None
 _geko_card_model: Any = None
 _geko_strategy_answers: List[int] = []
+_geko_info: Dict[str, Any] = {}
 
 
 def _ensure_geko_models() -> bool:
-    global _geko_loaded, _geko_bidding_model, _geko_card_model, _geko_strategy_answers
+    global _geko_loaded, _geko_bidding_model, _geko_card_model, _geko_strategy_answers, _geko_info
     with _geko_lock:
         if _geko_loaded:
             return _geko_bidding_model is not None
         _geko_loaded = True
         try:
-            from playable_bridge_ai import BiddingModel, strategy_answers_for_profile  # type: ignore
+            from playable_bridge_ai import (  # type: ignore
+                DEFAULT_STRATEGY_PROFILE,
+                BiddingModel,
+                bid_model_dir,
+                card_model_dir,
+                strategy_answers_for_profile,
+            )
             from BEST_CARD_PLAY.best_card_play import BestCardPlayModel  # type: ignore
-            _geko_bidding_model = BiddingModel()
-            _geko_card_model = BestCardPlayModel(GEKO_ROOT / "BEST_CARD_PLAY" / "model")
-            _geko_strategy_answers = strategy_answers_for_profile(1)
-            logger.info("GEKO bidding and card-play models loaded.")
+            _geko_bidding_model = BiddingModel(bid_model_dir())
+            _geko_card_model = BestCardPlayModel(card_model_dir())
+            _geko_strategy_answers = strategy_answers_for_profile(DEFAULT_STRATEGY_PROFILE)
+            _geko_info = {
+                "bid_model_dir": str(_geko_bidding_model.model_dir),
+                "bid_feature_schema": _geko_bidding_model.schema_version,
+                "card_model_dir": str(card_model_dir()),
+                "strategy_profile": DEFAULT_STRATEGY_PROFILE,
+            }
+            logger.info("GEKO bidding and card-play models loaded: %s", _geko_info)
             return True
         except Exception as exc:
             logger.warning("GEKO models unavailable: %s", exc)
@@ -327,6 +340,13 @@ class BridgeUIHandler(SimpleHTTPRequestHandler):
     def _read_body(self) -> dict:
         length = int(self.headers.get("Content-Length", "0"))
         return json.loads(self.rfile.read(length).decode("utf-8"))
+
+    def do_GET(self):
+        if self.path.split("?", 1)[0] == "/healthz":
+            ready = _ensure_geko_models()
+            self._send_json(200 if ready else 503, {"status": "ok" if ready else "models_unavailable", **_geko_info})
+            return
+        super().do_GET()
 
     def do_POST(self):
         routes: Dict[str, Any] = {

@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Training outputs (large; keep in S3 or local only)
+artifacts/
+runs/
+*.jsonl
+!tests/fixtures/*.jsonl
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Trained v2 models installed into the runtime (deploy bakes them into the server image)
+MVP/GEKO_PLAYABLE_MODEL/BEST_BIDDING_V2/
+MVP/GEKO_PLAYABLE_MODEL/BEST_CARD_PLAY_V2/
